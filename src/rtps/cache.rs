@@ -336,6 +336,7 @@ pub(crate) struct HistoryCache {
     instance_state: BTreeMap<InstanceHandle, InstanceState>,
     // only use type Reader
     remote_writer_instance_state: BTreeMap<InstanceHandle, BTreeMap<GUID, WtierInstanceInfo>>,
+    instance_owner: BTreeMap<InstanceHandle, GUID>,
 }
 
 #[derive(Clone, Copy)]
@@ -385,6 +386,7 @@ impl HistoryCache {
             keyhash_instancehandle: BiMap::new(),
             instance_state: BTreeMap::new(),
             remote_writer_instance_state: BTreeMap::new(),
+            instance_owner: BTreeMap::new(),
         }
     }
     pub fn key_hash2instance_handle(&mut self, keyhash: KeyHash) -> Option<InstanceHandle> {
@@ -517,39 +519,27 @@ impl HistoryCache {
             false
         }
     }
-    fn is_owner(&self, writer_guid: GUID, instance_handle: InstanceHandle) -> bool {
+    fn most_strong(&self, instance_handle: InstanceHandle) -> Option<GUID> {
         assert_eq!(self.hc_type, HistoryCacheType::Reader);
+        let mut res = None;
         if let Some(v) = self.remote_writer_instance_state.get(&instance_handle) {
             let mut most_strong = OwnershipStrength(i32::MIN);
-            let mut target_strength = None;
+            // DDS v1.4 spec, 2.2.3.9.2 EXCLUSIVE kind
+            // It is possible that multiple DataWriter objects with the same strength modify the same instance.
+            // If this occurs the Service will pick one of the DataWriter objects as the “owner.”
+            // It is not specified how the owner is selected. However, it is required that the policy used to
+            // select the owner is such that all DataReader objects will make the same choice of the particular DataWriter that is the owner.
+            //
+            // In this implementation, if multiple Writers have the same `OwnershipStrength`,
+            // the Writer with the greatest `GUID` is selected as the owner.
             for (&wguid, wi) in v {
-                if wguid == writer_guid {
-                    if wi.owner_ship == Ownership::Shared {
-                        return true;
-                    }
-                    match wi.instance_state {
-                        WriterInstanceStateKind::Alive | WriterInstanceStateKind::Disposed => {
-                            target_strength = Some(wi.owner_ship_strength);
-                            most_strong = core::cmp::max(wi.owner_ship_strength, most_strong);
-                        }
-                        WriterInstanceStateKind::Unregistered
-                        | WriterInstanceStateKind::UnregisteredDisposed => return false,
-                    }
-                } else {
-                    if wi.instance_state == WriterInstanceStateKind::Alive
-                        || wi.instance_state == WriterInstanceStateKind::Disposed
-                    {
-                        most_strong = core::cmp::max(wi.owner_ship_strength, most_strong);
-                    }
+                if wi.owner_ship_strength > most_strong {
+                    most_strong = wi.owner_ship_strength;
+                    res = Some(wguid);
                 }
             }
-            if let Some(ts) = target_strength {
-                return ts == most_strong;
-            } else {
-                return false;
-            }
         }
-        false
+        res
     }
     pub fn remove_writer(&mut self, writer_guid: GUID) {
         assert_eq!(self.hc_type, HistoryCacheType::Reader);
@@ -587,7 +577,11 @@ impl HistoryCache {
         let key = HCKey::new(change.writer_guid, seq_num);
         let ih = change.instance_handle;
         if self.hc_type == HistoryCacheType::Reader {
-            let is_owner_first = self.is_owner(change.writer_guid, ih);
+            let is_owner_first = if let Some(&owner) = self.instance_owner.get(&ih) {
+                owner == change.writer_guid
+            } else {
+                false
+            };
             let mut owner_ship = None;
             if let Some(wiv) = self.remote_writer_instance_state.get_mut(&ih) {
                 if let Some(wi) = wiv.get_mut(&change.writer_guid) {
@@ -607,7 +601,6 @@ impl HistoryCache {
                             WriterInstanceStateKind::Alive,
                             change.writer_guid,
                             owner_ship.unwrap(),
-                            is_owner_first,
                         );
                     } else {
                         if let Some(iq) = change.inline_qos {
@@ -620,7 +613,6 @@ impl HistoryCache {
                                         WriterInstanceStateKind::UnregisteredDisposed,
                                         change.writer_guid,
                                         owner_ship.unwrap(),
-                                        is_owner_first,
                                     );
                                 } else if si.contains(StatusInfoFlag::Disposed) {
                                     self.update_remote_instance_state(
@@ -628,7 +620,6 @@ impl HistoryCache {
                                         WriterInstanceStateKind::Disposed,
                                         change.writer_guid,
                                         owner_ship.unwrap(),
-                                        is_owner_first,
                                     );
                                 } else if si.contains(StatusInfoFlag::Unregistered) {
                                     self.update_remote_instance_state(
@@ -636,7 +627,6 @@ impl HistoryCache {
                                         WriterInstanceStateKind::Unregistered,
                                         change.writer_guid,
                                         owner_ship.unwrap(),
-                                        is_owner_first,
                                     );
                                 }
                             } else {
@@ -650,16 +640,20 @@ impl HistoryCache {
                     }
                 }
             }
-            if let Some(os) = owner_ship {
-                if os == Ownership::Exclusive && !is_owner_first {
-                    // not owner, do nothing
-                    debug!(
-                        "added change {} from non owner writer {}",
-                        change.sequence_number.0, change.writer_guid
-                    );
-                    return Ok(());
-                }
+            let is_owner_now = if let Some(&owner) = self.instance_owner.get(&ih) {
+                owner == change.writer_guid
             } else {
+                false
+            };
+            if Some(Ownership::Exclusive) == owner_ship && !(is_owner_first || is_owner_now) {
+                // not owner, do nothing
+                debug!(
+                    "added change {} from non owner writer {}",
+                    change.sequence_number.0, change.writer_guid
+                );
+                return Ok(());
+            }
+            if owner_ship.is_none() {
                 unreachable!(
                     "attempt add_change to HistoryCache unkown instance\n\tWriter: {}\n\t{}",
                     change.writer_guid, ih
@@ -885,13 +879,13 @@ impl HistoryCache {
         }
     }
 
+    // Update WriterInstanceState, InstanceState and Owner
     fn update_remote_instance_state(
         &mut self,
         instance_handle: InstanceHandle,
         w_instance_state: WriterInstanceStateKind,
         writer_guid: GUID,
         owner_ship: Ownership,
-        is_owner: bool,
     ) {
         assert_eq!(self.hc_type, HistoryCacheType::Reader);
         debug!(
@@ -899,42 +893,98 @@ impl HistoryCache {
             instance_handle, w_instance_state
         );
 
-        // update writer insatnce state
+        let owner = self.instance_owner.get(&instance_handle).copied();
+
+        // Update the writer state before evaluating the instance state.
         if let Some(v) = self.remote_writer_instance_state.get_mut(&instance_handle) {
-            if let Some(wi) = v.get_mut(&writer_guid) {
-                wi.instance_state = w_instance_state;
-            } else {
-                unreachable!("attempt to udpate state of unkown writer");
+            match w_instance_state {
+                WriterInstanceStateKind::Unregistered
+                | WriterInstanceStateKind::UnregisteredDisposed => {
+                    v.remove(&writer_guid);
+                    if owner == Some(writer_guid) {
+                        self.instance_owner.remove(&instance_handle);
+                    }
+                }
+                WriterInstanceStateKind::Alive | WriterInstanceStateKind::Disposed => {
+                    if let Some(wi) = v.get_mut(&writer_guid) {
+                        wi.instance_state = w_instance_state;
+                    } else {
+                        unreachable!("attempt to udpate state of unkown writer");
+                    }
+                }
             }
         } else {
             unreachable!("attempt to udpate state of unkown instance");
         }
 
-        // update instance state
-        if !(owner_ship == Ownership::Exclusive && !is_owner) {
-            if let Some(is) = self.instance_state.get_mut(&instance_handle) {
-                match is.state {
-                    InstanceStateKind::Alive => match w_instance_state {
-                        WriterInstanceStateKind::Alive => (),
-                        WriterInstanceStateKind::Disposed
-                        | WriterInstanceStateKind::UnregisteredDisposed => {
+        let most_strong = self.most_strong(instance_handle);
+        self.apply_remote_instance_state_transition(
+            instance_handle,
+            w_instance_state,
+            writer_guid,
+            owner_ship,
+            owner,
+            most_strong,
+        );
+    }
+
+    fn apply_remote_instance_state_transition(
+        &mut self,
+        instance_handle: InstanceHandle,
+        w_instance_state: WriterInstanceStateKind,
+        writer_guid: GUID,
+        owner_ship: Ownership,
+        owner: Option<GUID>,
+        most_strong: Option<GUID>,
+    ) {
+        if let Some(is) = self.instance_state.get_mut(&instance_handle) {
+            match is.state {
+                InstanceStateKind::Alive => match w_instance_state {
+                    WriterInstanceStateKind::Alive => match owner_ship {
+                        Ownership::Shared => {
+                            // do nothing
+                        }
+                        Ownership::Exclusive => {
+                            if let Some(owner) = owner {
+                                if owner != writer_guid {
+                                    self.instance_owner
+                                        .insert(instance_handle, most_strong.unwrap());
+                                }
+                            } else {
+                                self.instance_owner.insert(instance_handle, writer_guid);
+                            }
+                        }
+                    },
+                    WriterInstanceStateKind::Disposed
+                    | WriterInstanceStateKind::UnregisteredDisposed => match owner_ship {
+                        Ownership::Shared => {
                             debug!(
                                 "update_remote_instance_state: {:?}, {:?}, Alive to Disposed",
                                 instance_handle, w_instance_state
                             );
                             is.state = InstanceStateKind::NotAliveDisposed;
                         }
-                        WriterInstanceStateKind::Unregistered => {
+                        Ownership::Exclusive => {
+                            // NOTE: Even if the `ownership_strength` of the writer with `writer_guid` is greater than that of the current owner,
+                            // ignore the `disposed()` message if it is the first message the Reader receives from that writer.
+                            if owner == Some(writer_guid) {
+                                debug!(
+                                    "update_remote_instance_state: {:?}, {:?}, Alive to Disposed",
+                                    instance_handle, w_instance_state
+                                );
+                                is.state = InstanceStateKind::NotAliveDisposed;
+                            }
+                        }
+                    },
+                    WriterInstanceStateKind::Unregistered => {
+                        if owner_ship == Ownership::Shared || owner == Some(writer_guid) {
                             if let Some(wiv) =
                                 self.remote_writer_instance_state.get(&instance_handle)
                             {
-                                let mut instance_alive = false;
-                                for wi in wiv.values() {
-                                    if wi.instance_state == WriterInstanceStateKind::Alive {
-                                        instance_alive = true;
-                                    }
-                                }
-                                if !instance_alive {
+                                let has_alive_writer = wiv
+                                    .values()
+                                    .any(|wi| wi.instance_state == WriterInstanceStateKind::Alive);
+                                if !has_alive_writer {
                                     debug!(
                                         "update_remote_instance_state: {:?}, {:?}, Alive to NoWriters",
                                         instance_handle, w_instance_state
@@ -945,45 +995,56 @@ impl HistoryCache {
                                 unreachable!();
                             }
                         }
-                    },
-                    InstanceStateKind::NotAliveDisposed => match w_instance_state {
-                        WriterInstanceStateKind::Alive => {
-                            debug!(
-                                "update_remote_instance_state: {:?}, {:?}, Disposed to Alive",
-                                instance_handle, w_instance_state
-                            );
+                    }
+                },
+                InstanceStateKind::NotAliveDisposed => match w_instance_state {
+                    WriterInstanceStateKind::Alive => match owner_ship {
+                        Ownership::Shared => {
                             is.state = InstanceStateKind::Alive;
                             is.disposed_generation_count += 1;
                             is.viewed = false;
                         }
-                        WriterInstanceStateKind::Disposed
-                        | WriterInstanceStateKind::Unregistered
-                        | WriterInstanceStateKind::UnregisteredDisposed => (),
-                    },
-                    InstanceStateKind::NotAliveNoWriters => match w_instance_state {
-                        WriterInstanceStateKind::Alive => {
-                            debug!(
-                                "update_remote_instance_state: {:?}, {:?}, NoWriters to Alive",
-                                instance_handle, w_instance_state
-                            );
-                            is.state = InstanceStateKind::Alive;
-                            is.no_writers_generation_count += 1;
-                            is.viewed = false;
+                        Ownership::Exclusive => {
+                            if owner == Some(writer_guid)
+                                || owner.is_none()
+                                || most_strong == Some(writer_guid)
+                            {
+                                debug!(
+                                    "update_remote_instance_state: {:?}, {:?}, Disposed to Alive",
+                                    instance_handle, w_instance_state
+                                );
+                                is.state = InstanceStateKind::Alive;
+                                is.disposed_generation_count += 1;
+                                is.viewed = false;
+                                self.instance_owner.insert(instance_handle, writer_guid);
+                            }
                         }
-                        WriterInstanceStateKind::Disposed
-                        | WriterInstanceStateKind::UnregisteredDisposed => {
-                            debug!(
-                                "update_remote_instance_state: {:?}, {:?}, NoWriters to Disposed",
-                                instance_handle, w_instance_state
-                            );
-                            is.state = InstanceStateKind::NotAliveDisposed;
-                        }
-                        WriterInstanceStateKind::Unregistered => (),
                     },
-                }
+                    WriterInstanceStateKind::Disposed
+                    | WriterInstanceStateKind::Unregistered
+                    | WriterInstanceStateKind::UnregisteredDisposed => (),
+                },
+                InstanceStateKind::NotAliveNoWriters => match w_instance_state {
+                    WriterInstanceStateKind::Alive => {
+                        if owner_ship == Ownership::Exclusive {
+                            assert!(owner.is_none());
+                            self.instance_owner.insert(instance_handle, writer_guid);
+                        }
+                        debug!(
+                            "update_remote_instance_state: {:?}, {:?}, NoWriters to Alive",
+                            instance_handle, w_instance_state
+                        );
+                        is.state = InstanceStateKind::Alive;
+                        is.no_writers_generation_count += 1;
+                        is.viewed = false;
+                    }
+                    WriterInstanceStateKind::Disposed
+                    | WriterInstanceStateKind::UnregisteredDisposed => {
+                        // ignore
+                    }
+                    WriterInstanceStateKind::Unregistered => (),
+                },
             }
-        } else {
-            // do nothing
         }
     }
 
