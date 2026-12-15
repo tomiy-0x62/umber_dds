@@ -440,6 +440,7 @@ impl HistoryCache {
             ih
         }
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn reader_register_instance(
         &mut self,
         keyhash: KeyHash,
@@ -588,13 +589,13 @@ impl HistoryCache {
                     owner_ship = Some(wi.owner_ship);
                     if data_msg_kind == DataMsgKind::Data
                         || (data_msg_kind == DataMsgKind::DataStateUpdate
-                            && change.inline_qos.and_then(|iq| iq.status_info).map_or(
-                                false,
-                                |si| {
+                            && change
+                                .inline_qos
+                                .and_then(|iq| iq.status_info)
+                                .is_some_and(|si| {
                                     !si.contains(StatusInfoFlag::Disposed)
                                         && !si.contains(StatusInfoFlag::Unregistered)
-                                },
-                            ))
+                                }))
                     {
                         self.update_remote_instance_state(
                             ih,
