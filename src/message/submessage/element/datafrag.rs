@@ -20,7 +20,7 @@ pub struct DataFrag {
     /// SerializedPayload. The headers at the beginning of SerializedPayload
     /// appear only at the first fragment. The fragmentation mechanism here
     /// should treat serialized_payload as an opaque stream of bytes."
-    pub serialized_payload: SerializedPayload,
+    pub serialized_payload: Bytes,
 }
 
 impl DataFrag {
@@ -89,8 +89,7 @@ impl DataFrag {
         };
         // TODO: Validity checks
         //
-        let serialized_payload =
-            SerializedPayload::from_bytes(&buffer.clone().split_off(readed_byte)).unwrap();
+        let serialized_payload = buffer.clone().split_off(readed_byte);
 
         Ok(Self {
             reader_id,
@@ -127,7 +126,7 @@ impl<C: Context> Writable<C> for DataFrag {
         if self.inline_qos.is_some() && !self.inline_qos.as_ref().unwrap().parameters.is_empty() {
             writer.write_value(&self.inline_qos)?;
         }
-        writer.write_value(&self.serialized_payload)?;
+        writer.write_bytes(&self.serialized_payload)?;
         Ok(())
     }
 }

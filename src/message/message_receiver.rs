@@ -27,10 +27,132 @@ use alloc::collections::BTreeMap;
 use alloc::fmt;
 use alloc::sync::Arc;
 use awkernel_sync::rwlock::RwLock;
+use bytes::{BufMut, BytesMut};
 use log::{debug, error, info, trace, warn};
 use mio_extras::channel as mio_channel;
 use speedy::Endianness;
 use std::error;
+
+struct DataFragBuffer {
+    buf: BTreeMap<(GUID, SequenceNumber), DataFragBufferEntry>,
+}
+
+impl DataFragBuffer {
+    fn new() -> Self {
+        DataFragBuffer {
+            buf: BTreeMap::new(),
+        }
+    }
+}
+
+struct DataFragBufferEntry {
+    reader_id: EntityId,
+    writer_id: EntityId,
+    writer_sn: SequenceNumber,
+    flag: BitFlags<DataFragFlag>,
+    inline_qos: Option<ParameterList>,
+    data_size: u32,
+    _fragment_size: u16,
+    expect_fragment_count: u32,
+    current_fragment_count: u16,
+    fragment: BTreeMap<FragmentNumber, (u16, Bytes)>, // <fragments_starting_num, (fragments_in_submessage ,serialized_payload)>
+}
+
+impl DataFragBufferEntry {
+    fn new_from_data_frag(flag: BitFlags<DataFragFlag>, data_frag: DataFrag) -> Self {
+        // expect_fragment_count: (dataSize / fragmentSize) + ((dataSize % fragmentSize) ? 1 : 0)
+        let expect_fragment_count = (data_frag.data_size / data_frag.fragment_size as u32)
+            + if data_frag.data_size % data_frag.fragment_size as u32 != 0 {
+                1
+            } else {
+                0
+            };
+        let mut fragment = BTreeMap::new();
+        let fsn = data_frag.fragment_starting_num;
+        let fis = data_frag.fragments_in_submessage;
+        fragment.insert(fsn, (fis, data_frag.serialized_payload));
+        Self {
+            reader_id: data_frag.reader_id,
+            writer_id: data_frag.writer_id,
+            writer_sn: data_frag.writer_sn,
+            flag,
+            inline_qos: data_frag.inline_qos,
+            data_size: data_frag.data_size,
+            _fragment_size: data_frag.fragment_size,
+            expect_fragment_count,
+            current_fragment_count: data_frag.fragments_in_submessage,
+            fragment,
+        }
+    }
+    fn add_data_frag(
+        &mut self,
+        flag: BitFlags<DataFragFlag>,
+        data_frag: DataFrag,
+    ) -> Result<bool, MessageError> {
+        if flag.contains(DataFragFlag::InlineQos) {
+            // TODO: cehck inline_qos
+        }
+        // TODO: flag check
+        self.current_fragment_count += data_frag.fragments_in_submessage;
+        if self.fragment.contains_key(&data_frag.fragment_starting_num) {
+            Err(MessageError::Error("same fragment received".to_string()))
+        } else {
+            self.fragment.insert(
+                data_frag.fragment_starting_num,
+                (
+                    data_frag.fragments_in_submessage,
+                    data_frag.serialized_payload,
+                ),
+            );
+            Ok(self.is_complete())
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.expect_fragment_count == self.current_fragment_count as u32
+    }
+
+    fn to_data(self) -> Result<(BitFlags<DataFlag>, Data), MessageError> {
+        assert!(self.expect_fragment_count == self.current_fragment_count as u32);
+        let mut data_bytes = BytesMut::with_capacity(self.data_size as usize);
+        let mut current_fragment_cursor = 1;
+        // fragment: BTreeMap<FragmentNumber, (u16, Bytes)>, // <fragments_starting_num, (fragments_in_submessage ,serialized_payload)>
+        for (fsn, (fis, frag)) in self.fragment {
+            if current_fragment_cursor != fsn {
+                return Err(MessageError::Warn(
+                    "DataFragBufferEntry.get_data called but wrong in frag".to_string(),
+                ));
+            }
+            current_fragment_cursor += fis as u32;
+            data_bytes.put(frag);
+        }
+        let sp = SerializedPayload::from_bytes(&data_bytes.freeze()).expect("");
+        let mut data_flag: BitFlags<DataFlag> = if self.flag.contains(DataFragFlag::Key) {
+            DataFlag::Key.into()
+        } else {
+            DataFlag::Data.into()
+        };
+        if self.inline_qos.is_some() {
+            data_flag |= DataFlag::InlineQos;
+        }
+        if self.flag.contains(DataFragFlag::Endianness) {
+            data_flag |= DataFlag::Endianness;
+        }
+        if self.flag.contains(DataFragFlag::NonStandardPayload) {
+            data_flag |= DataFlag::NonStandardPayload;
+        }
+        Ok((
+            data_flag,
+            Data::new(
+                self.reader_id,
+                self.writer_id,
+                self.writer_sn,
+                self.inline_qos,
+                Some(sp),
+            ),
+        ))
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum MessageError {
@@ -142,6 +264,7 @@ pub struct MessageReceiver {
     spdp_data: SerializedPayload,
     spdp_data_kh: Option<KeyHash>,
     disc_db: DiscoveryDB,
+    data_frag_buffer: DataFragBuffer,
 }
 
 impl MessageReceiver {
@@ -168,6 +291,7 @@ impl MessageReceiver {
             spdp_data,
             spdp_data_kh,
             disc_db,
+            data_frag_buffer: DataFragBuffer::new(),
         }
     }
 
@@ -295,20 +419,20 @@ impl MessageReceiver {
             EntitySubmessage::Data(data, flags) => {
                 self.handle_data_submsg(data, flags, readers, writers)
             }
-            EntitySubmessage::DataFrag(data_frag, flags) => {
-                Self::handle_datafrag_submsg(data_frag, flags).map(|_| None)
-            }
+            EntitySubmessage::DataFrag(data_frag, flags) => self
+                .handle_datafrag_submsg(data_frag, flags, readers, writers)
+                .map(|_| None),
             EntitySubmessage::Gap(gap, flags) => {
                 self.handle_gap_submsg(gap, flags, readers).map(|_| None)
             }
             EntitySubmessage::HeartBeat(heartbeat, flags) => self
                 .handle_heartbeat_submsg(heartbeat, flags, readers)
                 .map(|_| None),
-            EntitySubmessage::HeartbeatFrag(heartbeatfrag, flags) => {
-                Self::handle_heartbeatfrag_submsg(heartbeatfrag, flags).map(|_| None)
-            }
+            EntitySubmessage::HeartbeatFrag(heartbeatfrag, flags) => self
+                .handle_heartbeatfrag_submsg(heartbeatfrag, flags)
+                .map(|_| None),
             EntitySubmessage::NackFrag(nack_frag, flags) => {
-                Self::handle_nackfrag_submsg(nack_frag, flags).map(|_| None)
+                self.handle_nackfrag_submsg(nack_frag, flags).map(|_| None)
             }
         }
     }
@@ -1453,12 +1577,38 @@ impl MessageReceiver {
         Ok(())
     }
     fn handle_datafrag_submsg(
-        _data_frag: DataFrag,
-        _flag: BitFlags<DataFragFlag>,
-    ) -> Result<(), MessageError> {
-        Err(MessageError::Warn(
-            "received DATA_FRAG submessage, Umber DDS dosen't support DATA_FRAG yet".to_string(),
-        ))
+        &mut self,
+        data_frag: DataFrag,
+        flag: BitFlags<DataFragFlag>,
+        readers: &mut BTreeMap<EntityId, Box<dyn RtpsReader>>,
+        writers: &mut BTreeMap<EntityId, Writer>,
+    ) -> Result<Option<Vec<ReaderTimer>>, MessageError> {
+        let writer_guid = GUID::new(self.source_guid_prefix, data_frag.writer_id);
+        if let std::collections::btree_map::Entry::Occupied(mut entry) = self
+            .data_frag_buffer
+            .buf
+            .entry((writer_guid, data_frag.writer_sn))
+        {
+            let e = entry.get_mut();
+            if e.add_data_frag(flag, data_frag)? {
+                let (data_flag, data) = entry.remove().to_data()?;
+                self.handle_data_submsg(data, data_flag, readers, writers)
+            } else {
+                Ok(None)
+            }
+        } else {
+            let writer_sn = data_frag.writer_sn;
+            let entry = DataFragBufferEntry::new_from_data_frag(flag, data_frag);
+            if entry.is_complete() {
+                let (data_flag, data) = entry.to_data()?;
+                self.handle_data_submsg(data, data_flag, readers, writers)
+            } else {
+                self.data_frag_buffer
+                    .buf
+                    .insert((writer_guid, writer_sn), entry);
+                Ok(None)
+            }
+        }
     }
     fn handle_gap_submsg(
         &self,
@@ -1591,6 +1741,7 @@ impl MessageReceiver {
         Ok(())
     }
     fn handle_heartbeatfrag_submsg(
+        &mut self,
         _heartbeat_frag: HeartbeatFrag,
         _flag: BitFlags<HeartbeatFragFlag>,
     ) -> Result<(), MessageError> {
@@ -1600,6 +1751,7 @@ impl MessageReceiver {
         ))
     }
     fn handle_nackfrag_submsg(
+        &mut self,
         _nack_frag: NackFrag,
         _flag: BitFlags<NackFragFlag>,
     ) -> Result<(), MessageError> {
