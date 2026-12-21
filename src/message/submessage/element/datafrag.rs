@@ -24,6 +24,30 @@ pub struct DataFrag {
 }
 
 impl DataFrag {
+    pub fn new(
+        reader_id: EntityId,
+        writer_id: EntityId,
+        writer_sn: SequenceNumber,
+        fragment_starting_num: FragmentNumber,
+        fragments_in_submessage: u16,
+        data_size: u32,
+        fragment_size: u16,
+        inline_qos: Option<ParameterList>,
+        serialized_payload: Bytes,
+    ) -> Self {
+        Self {
+            reader_id,
+            writer_id,
+            writer_sn,
+            fragment_starting_num,
+            fragments_in_submessage,
+            data_size,
+            fragment_size,
+            inline_qos,
+            serialized_payload,
+        }
+    }
+
     pub fn deserialize(buffer: &Bytes, flags: BitFlags<DataFragFlag>) -> IoResult<Self> {
         let mut readed_byte = 0;
         let endiannes = if flags.contains(DataFragFlag::Endianness) {
