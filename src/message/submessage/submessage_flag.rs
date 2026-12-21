@@ -43,8 +43,8 @@ from_enndianness!(DataFlag);
 pub enum DataFragFlag {
     Endianness = 0b0001,
     InlineQos = 0b0010,
-    NonStandardPayload = 0b0100,
-    Key = 0b1000,
+    Key = 0b0100,
+    NonStandardPayload = 0b1000,
 }
 from_enndianness!(DataFragFlag);
 
