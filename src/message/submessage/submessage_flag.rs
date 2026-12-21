@@ -48,6 +48,22 @@ pub enum DataFragFlag {
 }
 from_enndianness!(DataFragFlag);
 
+impl DataFragFlag {
+    pub fn from_data_flags(flags: BitFlags<DataFlag>) -> BitFlags<DataFragFlag> {
+        let mut result = BitFlags::empty();
+        for flag in flags.iter() {
+            match flag {
+                DataFlag::Endianness => result |= DataFragFlag::Endianness,
+                DataFlag::InlineQos => result |= DataFragFlag::InlineQos,
+                DataFlag::Data => continue,
+                DataFlag::Key => result |= DataFragFlag::Key,
+                DataFlag::NonStandardPayload => result |= DataFragFlag::NonStandardPayload,
+            }
+        }
+        result
+    }
+}
+
 #[derive(Clone, Copy)]
 #[bitflags]
 #[repr(u8)]
