@@ -754,20 +754,22 @@ where
                 1,
                 false,
             );
-            let message = message_builder.build(self_guid_prefix);
-            let message_buf = message
-                .write_to_vec_with_ctx(self.endianness)
-                .expect("failed to serialize message");
+            let messages = message_builder.build(self_guid_prefix);
+            for msg in messages {
+                let message_buf = msg
+                    .write_to_vec_with_ctx(self.endianness)
+                    .expect("failed to serialize message");
 
-            for loc in ll_u {
-                self.send_msg_to_locator(
-                    loc,
-                    &message_buf,
-                    &format!(
-                        "acknack {{ base: {}, numBits: {} }}",
-                        bitmap_base.0, num_bits
-                    ),
-                );
+                for loc in ll_u {
+                    self.send_msg_to_locator(
+                        loc,
+                        &message_buf,
+                        &format!(
+                            "acknack {{ base: {}, numBits: {} }}",
+                            bitmap_base.0, num_bits
+                        ),
+                    );
+                }
             }
         } else {
             warn!(

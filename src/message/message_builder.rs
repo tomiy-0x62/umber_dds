@@ -3,7 +3,8 @@ use super::{
     submessage::{
         element::{AckNack, Data, Gap, Heartbeat, InfoDestination, InfoTimestamp},
         submessage_flag::{
-            AckNackFlag, DataFlag, GapFlag, HeartbeatFlag, InfoDestionationFlag, InfoTimestampFlag,
+            AckNackFlag, DataFlag, DataFragFlag, GapFlag, HeartbeatFlag, InfoDestionationFlag,
+            InfoTimestampFlag,
         },
         submessage_header::SubMessageHeader,
         EntitySubmessage, InterpreterSubmessage, SubMessage, SubMessageBody, SubMessageKind,
@@ -13,16 +14,33 @@ use super::{
 use crate::dds::key::KeyHash;
 use crate::rtps::cache::{CacheChange, PayloadKind};
 use crate::structure::{EntityId, GuidPrefix, ParameterId};
+use alloc::collections::VecDeque;
+use core::cmp::min;
+use enumflags2::BitFlags;
+use log::error;
 use speedy::Endianness;
 
+const UDP_MAX_PACKET_SIZE: usize = 65_535; // 2^16 - 1
+const RTPS_MAX_SUBMESSAGE_SIZE: usize = UDP_MAX_PACKET_SIZE; // Umber DDS currently support only UDP as transport
+const RTPS_MAX_MESSAGE_SIZE: usize = 14720; // same as Cyclone DDS
+const RTPS_MAX_REXMIT_MESSAGE_SIZE: usize = 1456; // same as Cyclone DDS
+const RTPS_FRAGMENT_SIZE: usize = 1344; // same as Cyclone DDS
+const RTPS_HEADER_SIZE: usize = 20;
+const SUBMESSAGE_HEADER_SIZE: usize = 4;
+const DATA_FRAG_BODY_HEADER_SIZE: usize = 32;
+
 pub struct MessageBuilder {
-    submessages: Vec<SubMessage>,
+    submessages: VecDeque<SubMessage>,
+    need_fragment: bool,
+    max_message_size: usize,
 }
 
 impl MessageBuilder {
     pub fn new() -> Self {
         Self {
-            submessages: Vec::new(),
+            submessages: VecDeque::new(),
+            need_fragment: false,
+            max_message_size: RTPS_MAX_MESSAGE_SIZE,
         }
     }
 
@@ -51,7 +69,7 @@ impl MessageBuilder {
             header: ts_header,
             body: ts_body,
         };
-        self.submessages.push(ts_msg);
+        self.submessages.push_back(ts_msg);
     }
 
     pub fn info_dst(&mut self, endiannes: Endianness, destination: GuidPrefix) {
@@ -71,7 +89,7 @@ impl MessageBuilder {
             header: dst_header,
             body: dst_body,
         };
-        self.submessages.push(dst_msg);
+        self.submessages.push_back(dst_msg);
     }
 
     pub fn acknack(
@@ -99,7 +117,7 @@ impl MessageBuilder {
             header: acknack_header,
             body: acknack_body,
         };
-        self.submessages.push(acknack_msg);
+        self.submessages.push_back(acknack_msg);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -135,7 +153,7 @@ impl MessageBuilder {
             header: hb_header,
             body: hb_body,
         };
-        self.submessages.push(hb_msg);
+        self.submessages.push_back(hb_msg);
     }
 
     pub fn data(
@@ -145,7 +163,15 @@ impl MessageBuilder {
         reader_id: EntityId,
         cache_change: &CacheChange,
         key_hash: Option<KeyHash>,
+        resend: bool,
     ) {
+        let message_size_limit = if resend {
+            RTPS_MAX_REXMIT_MESSAGE_SIZE
+        } else {
+            RTPS_MAX_MESSAGE_SIZE
+        };
+        self.max_message_size = min(self.max_message_size, message_size_limit);
+
         let mut data_flag = DataFlag::from_enndianness(endiannes);
         let payload_length;
         let serialized_payload = cache_change.data_value();
@@ -204,26 +230,136 @@ impl MessageBuilder {
         } else {
             None
         };
+
         let data = Data::new(
             reader_id,
             writer_id,
             cache_change.sequence_number,
-            inline_qos,
+            inline_qos.clone(),
             serialized_payload.cloned(),
         );
         let data_body = SubMessageBody::Entity(EntitySubmessage::Data(data, data_flag));
         // extra_flags(2), octets_to_inlineQos(2), reader_id(4), writer_id(4), writer_sn(8) octet
         let data_body_length = 2 + 2 + 4 + 4 + 8 + inline_qos_len + payload_length;
-        let data_header = SubMessageHeader::new(
-            SubMessageKind::DATA as u8,
-            data_flag.bits(),
-            data_body_length as u16,
-        );
-        let data_msg = SubMessage {
-            header: data_header,
-            body: data_body,
-        };
-        self.submessages.push(data_msg);
+        let current_message_size = RTPS_HEADER_SIZE
+            + self
+                .submessages
+                .iter()
+                .map(|submessage| {
+                    SUBMESSAGE_HEADER_SIZE + submessage.header.get_content_len() as usize
+                })
+                .sum::<usize>();
+        if data_body_length > RTPS_MAX_SUBMESSAGE_SIZE
+            || current_message_size + SUBMESSAGE_HEADER_SIZE + data_body_length > message_size_limit
+        {
+            let Some(serialized_payload) = serialized_payload else {
+                error!("cannot fragment an oversized DATA submessage without a payload");
+                return;
+            };
+            if !data_flag.contains(DataFlag::Data) && !data_flag.contains(DataFlag::Key) {
+                error!("cannot fragment an oversized DATA submessage without DATA or KEY");
+                return;
+            }
+            if let Err(error) = self.data_frag(
+                cache_change,
+                serialized_payload,
+                inline_qos,
+                inline_qos_len,
+                reader_id,
+                writer_id,
+                data_flag,
+                resend,
+            ) {
+                error!("failed to fragment DATA submessage: {error}");
+            }
+        } else {
+            let data_header = SubMessageHeader::new(
+                SubMessageKind::DATA as u8,
+                data_flag.bits(),
+                data_body_length as u16,
+            );
+            let data_msg = SubMessage {
+                header: data_header,
+                body: data_body,
+            };
+            self.submessages.push_back(data_msg);
+        }
+    }
+
+    fn data_frag(
+        &mut self,
+        cache_change: &CacheChange,
+        serialized_payload: &SerializedPayload,
+        inline_qos: Option<ParameterList>,
+        inline_qos_len: usize,
+        reader_id: EntityId,
+        writer_id: EntityId,
+        data_flag: BitFlags<DataFlag>,
+        resend: bool,
+    ) -> Result<(), &'static str> {
+        let mut sp = serialized_payload.to_bytes();
+        if sp.is_empty() {
+            return Err("serialized payload is empty");
+        }
+        let data_size =
+            u32::try_from(sp.len()).map_err(|_| "serialized payload length exceeds u32")?;
+
+        self.need_fragment = true;
+
+        let mut fragment_starting_num = 1;
+        loop {
+            let is_first_fragment = fragment_starting_num == 1;
+            let fragment_inline_qos_len = if is_first_fragment { inline_qos_len } else { 0 };
+            let max_message_size = if resend {
+                RTPS_MAX_REXMIT_MESSAGE_SIZE
+            } else {
+                RTPS_MAX_MESSAGE_SIZE
+            };
+            let fragment_payload_limit =
+                max_fragment_payload_size(max_message_size, fragment_inline_qos_len)
+                    .ok_or("DATA_FRAG headers and inline QoS exceed the message size limit")?;
+            let split = min(fragment_payload_limit, sp.len());
+            let body = sp.split_to(split);
+            let fragment_count = ((split + RTPS_FRAGMENT_SIZE - 1) / RTPS_FRAGMENT_SIZE) as u16;
+            // extra_flags(2), octets_to_inlineQos(2), reader_id(4), writer_id(4), writer_sn(8), fragment_starting_num(4), fragment_in_submessage(2), fragment_size(2), sample_size(4)
+            let datafrag_body_length = DATA_FRAG_BODY_HEADER_SIZE + fragment_inline_qos_len + split;
+            let datafrag = DataFrag::new(
+                reader_id,
+                writer_id,
+                cache_change.sequence_number,
+                fragment_starting_num,
+                fragment_count,
+                data_size,
+                RTPS_FRAGMENT_SIZE as u16,
+                if is_first_fragment {
+                    inline_qos.clone()
+                } else {
+                    None
+                },
+                body,
+            );
+            fragment_starting_num += fragment_count as u32;
+            let mut datafrag_flag = DataFragFlag::from_data_flags(data_flag);
+            if !is_first_fragment {
+                datafrag_flag.remove(DataFragFlag::InlineQos);
+            }
+            let datafrag_body =
+                SubMessageBody::Entity(EntitySubmessage::DataFrag(datafrag, datafrag_flag));
+            let datafrag_header = SubMessageHeader::new(
+                SubMessageKind::DATA_FRAG as u8,
+                datafrag_flag.bits(),
+                datafrag_body_length as u16,
+            );
+            let datafrag_msg = SubMessage {
+                header: datafrag_header,
+                body: datafrag_body,
+            };
+            self.submessages.push_back(datafrag_msg);
+            if sp.is_empty() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     pub fn gap(
@@ -244,13 +380,54 @@ impl MessageBuilder {
             header: gap_header,
             body: gap_body,
         };
-        self.submessages.push(gap_msg);
+        self.submessages.push_back(gap_msg);
     }
 
-    pub fn build(self, self_guid_prefix: GuidPrefix) -> Message {
-        Message {
-            header: Header::new(self_guid_prefix),
-            submessages: self.submessages,
+    pub fn build(mut self, self_guid_prefix: GuidPrefix) -> Vec<Message> {
+        let header = Header::new(self_guid_prefix);
+        if !self.need_fragment {
+            vec![Message {
+                header: header,
+                submessages: self.submessages,
+            }]
+        } else {
+            let mut msgs = Vec::new();
+            loop {
+                let mut submsgs = VecDeque::new();
+                let mut total_size = RTPS_HEADER_SIZE;
+                loop {
+                    let Some(next_submessage) = self.submessages.front() else {
+                        break;
+                    };
+                    let next_size =
+                        SUBMESSAGE_HEADER_SIZE + next_submessage.header.get_content_len() as usize;
+                    if !submsgs.is_empty() && total_size + next_size > self.max_message_size {
+                        break;
+                    }
+                    let submessage = self.submessages.pop_front().unwrap();
+                    total_size += next_size;
+                    submsgs.push_back(submessage);
+                    if self.submessages.is_empty() {
+                        break;
+                    }
+                }
+                msgs.push(Message {
+                    header,
+                    submessages: submsgs,
+                });
+                if self.submessages.is_empty() {
+                    break;
+                }
+            }
+            msgs
         }
     }
+}
+
+fn max_fragment_payload_size(max_message_size: usize, inline_qos_len: usize) -> Option<usize> {
+    let overhead =
+        RTPS_HEADER_SIZE + SUBMESSAGE_HEADER_SIZE + DATA_FRAG_BODY_HEADER_SIZE + inline_qos_len;
+    let available = max_message_size.checked_sub(overhead)?;
+    let fragment_count = available / RTPS_FRAGMENT_SIZE;
+    (fragment_count > 0).then_some(fragment_count * RTPS_FRAGMENT_SIZE)
 }

@@ -1,7 +1,7 @@
 use crate::structure::{GuidPrefix, VendorId};
 use speedy::{Readable, Writable};
 
-#[derive(Readable, Writable, Debug, Clone, PartialEq)]
+#[derive(Readable, Writable, Debug, Clone, Copy, PartialEq)]
 pub struct ProtocolVersion {
     pub major: u8,
     pub minor: u8,
@@ -11,7 +11,7 @@ impl ProtocolVersion {
     pub const PROTOCOLVERSION: Self = Self { major: 2, minor: 3 };
 }
 
-#[derive(Readable, Writable, Debug)]
+#[derive(Readable, Writable, Debug, Clone, Copy)]
 pub struct ProtocolId {
     protocol_id: [u8; 4],
 }
@@ -22,7 +22,7 @@ impl ProtocolId {
     };
 }
 
-#[derive(Readable, Writable, Debug)]
+#[derive(Readable, Writable, Debug, Clone, Copy)]
 pub struct Header {
     pub protocol: ProtocolId,
     pub version: ProtocolVersion,

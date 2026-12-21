@@ -388,13 +388,16 @@ impl Writer {
                         reid,
                         aa_change,
                         key_hash,
+                        false,
                     );
                     // TODO: piggybacking HB
-                    let message = message_builder.build(self_guid_prefix);
-                    let message_buf = message
-                        .write_to_vec_with_ctx(self.endianness)
-                        .expect("failed to serialize message");
-                    self.send_msg_to_locator(loc, message_buf, "data");
+                    let messages = message_builder.build(self_guid_prefix);
+                    for msg in messages {
+                        let message_buf = msg
+                            .write_to_vec_with_ctx(self.endianness)
+                            .expect("failed to serialize message");
+                        self.send_msg_to_locator(loc, message_buf, "data");
+                    }
                 }
             } else {
                 unreachable!("Writer::handle_write_data_cmd, attempt to get non-existent change with HCKey {{ guid: {}, seq_num: {} }} from writer_cache", self.guid, seq_num.0)
@@ -421,11 +424,13 @@ impl Writer {
                     gap_start,
                     SequenceNumberSet::from_vec(gap_start + SequenceNumber(1), vec![]),
                 );
-                let message = message_builder.build(self_guid_prefix);
-                let message_buf = message
-                    .write_to_vec_with_ctx(self.endianness)
-                    .expect("failed to serialize message");
-                self.send_msg_to_locator(loc, message_buf, "gap");
+                let messages = message_builder.build(self_guid_prefix);
+                for msg in messages {
+                    let message_buf = msg
+                        .write_to_vec_with_ctx(self.endianness)
+                        .expect("failed to serialize message");
+                    self.send_msg_to_locator(loc, message_buf, "gap");
+                }
             }
             if !self.is_reliable() {
                 self.writer_cache
@@ -477,13 +482,16 @@ impl Writer {
             EntityId::SPDP_BUILTIN_PARTICIPANT_DETECTOR,
             &a_change,
             None,
+            false,
         );
-        let message = message_builder.build(self.guid_prefix());
-        let message_buf = message
-            .write_to_vec_with_ctx(self.endianness)
-            .expect("failed to serialize message");
-        for loc in locator {
-            self.send_msg_to_locator(loc, message_buf.clone(), "data");
+        let messages = message_builder.build(self.guid_prefix());
+        for msg in messages {
+            let message_buf = msg
+                .write_to_vec_with_ctx(self.endianness)
+                .expect("failed to serialize message");
+            for loc in &locator {
+                self.send_msg_to_locator(*loc, message_buf.clone(), "data");
+            }
         }
     }
 
@@ -552,18 +560,20 @@ impl Writer {
                 self.hb_counter - 1,
                 false,
             );
-            let msg = message_builder.build(self_guid_prefix);
-            let message_buf = msg
-                .write_to_vec_with_ctx(self.endianness)
-                .expect("failed to serialize message");
-            self.send_msg_to_locator(
-                loc,
-                message_buf,
-                &format!(
-                    "heartbeat {{ first_sn: {}, last_sn: {} }}",
-                    first_sn.0, last_sn.0
-                ),
-            );
+            let messages = message_builder.build(self_guid_prefix);
+            for msg in messages {
+                let message_buf = msg
+                    .write_to_vec_with_ctx(self.endianness)
+                    .expect("failed to serialize message");
+                self.send_msg_to_locator(
+                    loc,
+                    message_buf,
+                    &format!(
+                        "heartbeat {{ first_sn: {}, last_sn: {} }}",
+                        first_sn.0, last_sn.0
+                    ),
+                );
+            }
         }
     }
 
@@ -688,12 +698,15 @@ impl Writer {
                         reid,
                         aa_change,
                         key_hash,
+                        true,
                     );
-                    let message = message_builder.build(self_guid_prefix);
-                    let message_buf = message
-                        .write_to_vec_with_ctx(self.endianness)
-                        .expect("failed to serialize message");
-                    self.send_msg_to_locator(loc, message_buf, "data");
+                    let messages = message_builder.build(self_guid_prefix);
+                    for msg in messages {
+                        let message_buf = msg
+                            .write_to_vec_with_ctx(self.endianness)
+                            .expect("failed to serialize message");
+                        self.send_msg_to_locator(loc, message_buf, "data");
+                    }
                 }
             } else {
                 // rtps spec, 8.4.2.2.4 Writers must eventually respond to a negative acknowledgment (reliable only)
@@ -714,11 +727,13 @@ impl Writer {
                         self.hb_counter - 1,
                         false,
                     );
-                    let msg = message_builder.build(self_guid_prefix);
-                    let message_buf = msg
-                        .write_to_vec_with_ctx(self.endianness)
-                        .expect("failed to serialize message");
-                    self.send_msg_to_locator(loc, message_buf, "heartbeat");
+                    let messages = message_builder.build(self_guid_prefix);
+                    for msg in messages {
+                        let message_buf = msg
+                            .write_to_vec_with_ctx(self.endianness)
+                            .expect("failed to serialize message");
+                        self.send_msg_to_locator(loc, message_buf, "heartbeat");
+                    }
                 }
             }
         }
@@ -737,11 +752,13 @@ impl Writer {
                     gap_start,
                     SequenceNumberSet::from_vec(gap_start + SequenceNumber(1), vec![]),
                 );
-                let message = message_builder.build(self_guid_prefix);
-                let message_buf = message
-                    .write_to_vec_with_ctx(self.endianness)
-                    .expect("failed to serialize message");
-                self.send_msg_to_locator(loc, message_buf, "gap");
+                let messages = message_builder.build(self_guid_prefix);
+                for msg in messages {
+                    let message_buf = msg
+                        .write_to_vec_with_ctx(self.endianness)
+                        .expect("failed to serialize message");
+                    self.send_msg_to_locator(loc, message_buf, "gap");
+                }
             }
         }
         self.an_state = AckNackState::Waiting;

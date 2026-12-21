@@ -12,13 +12,14 @@ use crate::message::{
     message_header::*,
     submessage::{element::*, submessage_flag::*, submessage_header::*, SubMessage, *},
 };
+use alloc::collections::VecDeque;
 use bytes::Bytes;
 use enumflags2::BitFlags;
 use speedy::{Context, Error, Readable, Writable, Writer};
 
 pub struct Message {
     pub header: Header,
-    pub submessages: Vec<SubMessage>,
+    pub submessages: VecDeque<SubMessage>,
 }
 
 impl Message {
@@ -28,7 +29,7 @@ impl Message {
         let rtps_header_buf = rtps_msg_buf.slice(..20);
         let rtps_header = Header::read_from_buffer(&rtps_header_buf).map_err(map_speedy_err)?;
         let mut rtps_body_buf = rtps_msg_buf.slice(20..);
-        let mut submessages: Vec<SubMessage> = Vec::new();
+        let mut submessages: VecDeque<SubMessage> = VecDeque::new();
         let sub_header_lenght = 4;
         while !rtps_body_buf.is_empty() {
             let submessage_header_buf = rtps_body_buf.split_to(sub_header_lenght);
@@ -178,7 +179,7 @@ impl Message {
                 SubMessageKind::UNKNOWN_RTPS => continue,
                 SubMessageKind::VENDORSPECIFIC => continue,
             };
-            submessages.push(SubMessage {
+            submessages.push_back(SubMessage {
                 header: submessage_header,
                 body: submessage_body,
             });
