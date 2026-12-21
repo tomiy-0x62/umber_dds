@@ -131,15 +131,11 @@ impl DataFrag {
 
 impl<C: Context> Writable<C> for DataFrag {
     fn write_to<T: ?Sized + Writer<C>>(&self, writer: &mut T) -> Result<(), C::Error> {
-        writer.write_u16(0)?;
-        if self.inline_qos.is_some() && !self.inline_qos.as_ref().unwrap().parameters.is_empty() {
-            todo!()
-        } else if self.inline_qos.is_some()
-            && self.inline_qos.as_ref().unwrap().parameters.is_empty()
-            || self.inline_qos.is_none()
-        {
-            writer.write_u16(24)?;
-        }
+        writer.write_u16(0)?; // extra_flags
+        writer.write_u16(28)?; // octets_to_inline_qos
+                               // reader_id(4) + writer_id(4) + writer_sn(8) +
+                               // fragment_starting_num(4) + fragment_in_submessage(2) +
+                               // fragment_size(2) + sample_size(4) = 28
         writer.write_value(&self.reader_id)?;
         writer.write_value(&self.writer_id)?;
         writer.write_value(&self.writer_sn)?;
@@ -147,8 +143,8 @@ impl<C: Context> Writable<C> for DataFrag {
         writer.write_value(&self.fragments_in_submessage)?;
         writer.write_value(&self.fragment_size)?;
         writer.write_value(&self.data_size)?;
-        if self.inline_qos.is_some() && !self.inline_qos.as_ref().unwrap().parameters.is_empty() {
-            writer.write_value(&self.inline_qos)?;
+        if let Some(inline_qos) = self.inline_qos.as_ref() {
+            writer.write_value(&inline_qos)?;
         }
         writer.write_bytes(&self.serialized_payload)?;
         Ok(())
