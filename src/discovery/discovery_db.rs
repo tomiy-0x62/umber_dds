@@ -51,13 +51,11 @@ impl DiscoveryDB {
         inner.remove_participant(guid_prefix)
     }
 
-    pub fn check_participant_liveliness(
-        &mut self,
-        timestamp: Timestamp,
-    ) -> (CoreDuration, Vec<GuidPrefix>) {
+    pub fn check_participant_liveliness(&mut self) -> (CoreDuration, Vec<GuidPrefix>) {
         let mut node = MCSNode::new();
         let mut inner = self.inner.lock(&mut node);
-        inner.check_participant_liveliness(timestamp)
+        let ts = Timestamp::now().unwrap_or(Timestamp::TIME_INVALID);
+        inner.check_participant_liveliness(ts)
     }
 
     /// Write the time when liveliness of remote Writers with guid_prefix was last updated to the discovery_db.

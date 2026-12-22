@@ -12,7 +12,7 @@ use crate::discovery::structure::data::{
     DiscoveredReaderData, DiscoveredWriterData, ParticipantMessageData, SDPBuiltinData,
     SPDPdiscoveredParticipantData,
 };
-use crate::message::submessage::element::{SerializedPayload, Timestamp};
+use crate::message::submessage::element::SerializedPayload;
 use crate::rtps::{reader::ReaderIngredients, writer::WriterIngredients};
 use crate::structure::{EntityId, GuidPrefix, TopicKind, GUID};
 use alloc::collections::BTreeMap;
@@ -409,9 +409,8 @@ impl Discovery {
                         PARTICIPANT_MESSAGE_READER => { /*self.handle_participant_message()*/ }
                         PARTICIPANT_LIVELINESS_TIMER => {
                             trace!("fired PARTICIPANT_LIVELINESS_TIMER");
-                            let ts = Timestamp::now().unwrap_or(Timestamp::TIME_INVALID);
                             let (next_duration, lost_participants) =
-                                self.discovery_db.check_participant_liveliness(ts);
+                                self.discovery_db.check_participant_liveliness();
                             for l in lost_participants {
                                 self.discdb_update_sender
                                     .send(DiscoveryDBUpdateNotifier::DeleteParticipant(l))
