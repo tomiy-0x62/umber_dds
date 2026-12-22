@@ -62,7 +62,7 @@ impl DataFragBufferEntry {
     fn new_from_data_frag(flag: BitFlags<DataFragFlag>, data_frag: DataFrag) -> Self {
         // expect_fragment_count: (dataSize / fragmentSize) + ((dataSize % fragmentSize) ? 1 : 0)
         let expect_fragment_count = (data_frag.data_size / data_frag.fragment_size as u32)
-            + if data_frag.data_size % data_frag.fragment_size as u32 != 0 {
+            + if !(data_frag.fragment_size as u32).is_multiple_of(data_frag.data_size) {
                 1
             } else {
                 0
@@ -94,17 +94,16 @@ impl DataFragBufferEntry {
         }
         // TODO: flag check
         self.current_fragment_count += data_frag.fragments_in_submessage;
-        if self.fragment.contains_key(&data_frag.fragment_starting_num) {
-            Err(MessageError::Error("same fragment received".to_string()))
-        } else {
-            self.fragment.insert(
-                data_frag.fragment_starting_num,
-                (
-                    data_frag.fragments_in_submessage,
-                    data_frag.serialized_payload,
-                ),
-            );
+        if let alloc::collections::btree_map::Entry::Vacant(e) =
+            self.fragment.entry(data_frag.fragment_starting_num)
+        {
+            e.insert((
+                data_frag.fragments_in_submessage,
+                data_frag.serialized_payload,
+            ));
             Ok(self.is_complete())
+        } else {
+            Err(MessageError::Error("same fragment received".to_string()))
         }
     }
 
@@ -112,7 +111,7 @@ impl DataFragBufferEntry {
         self.expect_fragment_count == self.current_fragment_count as u32
     }
 
-    fn to_data(self) -> Result<(BitFlags<DataFlag>, Data), MessageError> {
+    fn into_data(self) -> Result<(BitFlags<DataFlag>, Data), MessageError> {
         assert!(self.expect_fragment_count == self.current_fragment_count as u32);
         let mut data_bytes = BytesMut::with_capacity(self.data_size as usize);
         let mut current_fragment_cursor = 1;
@@ -1591,7 +1590,7 @@ impl MessageReceiver {
         {
             let e = entry.get_mut();
             if e.add_data_frag(flag, data_frag)? {
-                let (data_flag, data) = entry.remove().to_data()?;
+                let (data_flag, data) = entry.remove().into_data()?;
                 self.handle_data_submsg(data, data_flag, readers, writers)
             } else {
                 Ok(None)
@@ -1600,7 +1599,7 @@ impl MessageReceiver {
             let writer_sn = data_frag.writer_sn;
             let entry = DataFragBufferEntry::new_from_data_frag(flag, data_frag);
             if entry.is_complete() {
-                let (data_flag, data) = entry.to_data()?;
+                let (data_flag, data) = entry.into_data()?;
                 self.handle_data_submsg(data, data_flag, readers, writers)
             } else {
                 self.data_frag_buffer

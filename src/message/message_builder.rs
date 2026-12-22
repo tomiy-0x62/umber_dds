@@ -286,6 +286,7 @@ impl MessageBuilder {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn data_frag(
         &mut self,
         cache_change: &CacheChange,
@@ -320,7 +321,7 @@ impl MessageBuilder {
                     .ok_or("DATA_FRAG headers and inline QoS exceed the message size limit")?;
             let split = min(fragment_payload_limit, sp.len());
             let body = sp.split_to(split);
-            let fragment_count = ((split + RTPS_FRAGMENT_SIZE - 1) / RTPS_FRAGMENT_SIZE) as u16;
+            let fragment_count = split.div_ceil(RTPS_FRAGMENT_SIZE) as u16;
             // extra_flags(2), octets_to_inlineQos(2), reader_id(4), writer_id(4), writer_sn(8), fragment_starting_num(4), fragment_in_submessage(2), fragment_size(2), sample_size(4)
             let datafrag_body_length = DATA_FRAG_BODY_HEADER_SIZE + fragment_inline_qos_len + split;
             let datafrag = DataFrag::new(
@@ -387,7 +388,7 @@ impl MessageBuilder {
         let header = Header::new(self_guid_prefix);
         if !self.need_fragment {
             vec![Message {
-                header: header,
+                header,
                 submessages: self.submessages,
             }]
         } else {
@@ -395,10 +396,7 @@ impl MessageBuilder {
             loop {
                 let mut submsgs = VecDeque::new();
                 let mut total_size = RTPS_HEADER_SIZE;
-                loop {
-                    let Some(next_submessage) = self.submessages.front() else {
-                        break;
-                    };
+                while let Some(next_submessage) = self.submessages.front() {
                     let next_size =
                         SUBMESSAGE_HEADER_SIZE + next_submessage.header.get_content_len() as usize;
                     if !submsgs.is_empty() && total_size + next_size > self.max_message_size {

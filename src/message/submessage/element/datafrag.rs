@@ -24,6 +24,7 @@ pub struct DataFrag {
 }
 
 impl DataFrag {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         reader_id: EntityId,
         writer_id: EntityId,
