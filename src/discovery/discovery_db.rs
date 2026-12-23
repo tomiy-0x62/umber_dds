@@ -8,8 +8,7 @@ use alloc::collections::{
 };
 use alloc::sync::Arc;
 use awkernel_sync::{mcs::MCSNode, mutex::Mutex};
-use core::time::Duration as CoreDuration;
-use log::{debug, trace};
+use log::debug;
 
 #[derive(Clone, Copy)]
 pub enum EndpointState {
@@ -49,13 +48,6 @@ impl DiscoveryDB {
         let mut node = MCSNode::new();
         let mut inner = self.inner.lock(&mut node);
         inner.remove_participant(guid_prefix)
-    }
-
-    pub fn check_participant_liveliness(&mut self) -> (CoreDuration, Vec<GuidPrefix>) {
-        let mut node = MCSNode::new();
-        let mut inner = self.inner.lock(&mut node);
-        let ts = Timestamp::now().unwrap_or(Timestamp::TIME_INVALID);
-        inner.check_participant_liveliness(ts)
     }
 
     /// Write the time when liveliness of remote Writers with guid_prefix was last updated to the discovery_db.
@@ -203,36 +195,6 @@ impl DiscoveryDBInner {
 
     fn remove_participant(&mut self, guid_prefix: GuidPrefix) -> bool {
         self.participant_data.remove(&guid_prefix).is_some()
-    }
-
-    pub fn check_participant_liveliness(
-        &mut self,
-        timestamp: Timestamp,
-    ) -> (CoreDuration, Vec<GuidPrefix>) {
-        trace!("check livelienss of remote Participants",);
-        let mut next_duration = CoreDuration::MAX;
-        let mut lost = Vec::new();
-        for (prefix, (es, data)) in &mut self.participant_data {
-            if let EndpointState::Live(ts) = es {
-                if timestamp.checked_duration_since(ts).unwrap() > data.lease_duration.into() {
-                    lost.push(*prefix);
-                } else {
-                    next_duration = data.lease_duration.half().into();
-                }
-            }
-        }
-        for l in &lost {
-            self.participant_data.remove(l);
-            debug!(
-                "Participant that livelienss lost removed from discovery_db\n\tParticipant: {}",
-                l
-            );
-        }
-        if next_duration == CoreDuration::MAX {
-            (CoreDuration::new(5, 0), lost)
-        } else {
-            (next_duration, lost)
-        }
     }
 
     fn update_liveliness_with_guid_prefix_with_kind(

@@ -3,13 +3,16 @@ use crate::dds::qos::{
     policy::{Durability, History, HistoryQosKind, LivelinessQosKind, Reliability},
     DataReaderQosBuilder, DataWriterQosBuilder,
 };
-use crate::discovery::discovery_db::DiscoveryDB;
-use crate::discovery::structure::{
-    builtin_endpoint::BuiltinEndpoint,
-    data::{
-        ParticipantMessageData, ParticipantMessageKind, SDPBuiltinData,
-        SPDPdiscoveredParticipantData,
+use crate::discovery::{
+    discovery_db::DiscoveryDB,
+    structure::{
+        builtin_endpoint::BuiltinEndpoint,
+        data::{
+            ParticipantMessageData, ParticipantMessageKind, SDPBuiltinData,
+            SPDPdiscoveredParticipantData,
+        },
     },
+    EntityUpdate,
 };
 use crate::message::{
     submessage::{element::*, submessage_flag::*, *},
@@ -28,6 +31,7 @@ use alloc::fmt;
 use alloc::sync::Arc;
 use awkernel_sync::rwlock::RwLock;
 use bytes::{BufMut, BytesMut};
+use core::time::Duration as CoreDuration;
 use log::{debug, error, info, trace, warn};
 use mio_extras::channel as mio_channel;
 use speedy::Endianness;
@@ -310,6 +314,7 @@ impl MessageReceiver {
         messages: Vec<UdpMessage>,
         writers: &mut BTreeMap<EntityId, Writer>,
         readers: &mut BTreeMap<EntityId, Box<dyn RtpsReader>>,
+        notify_entity_update_sender: &mio_channel::Sender<EntityUpdate>,
     ) -> Option<Vec<ReaderTimer>> {
         let mut rtv = Vec::new();
         for message in messages {
@@ -345,7 +350,12 @@ impl MessageReceiver {
                 rtps_message.header.guid_prefix,
                 rtps_message.summary()
             );
-            if let Some(mut rt) = self.handle_parsed_packet(rtps_message, writers, readers) {
+            if let Some(mut rt) = self.handle_parsed_packet(
+                rtps_message,
+                writers,
+                readers,
+                notify_entity_update_sender,
+            ) {
                 rtv.append(&mut rt);
             };
         }
@@ -361,6 +371,7 @@ impl MessageReceiver {
         rtps_msg: Message,
         writers: &mut BTreeMap<EntityId, Writer>,
         readers: &mut BTreeMap<EntityId, Box<dyn RtpsReader>>,
+        notify_entity_update_sender: &mio_channel::Sender<EntityUpdate>,
     ) -> Option<Vec<ReaderTimer>> {
         self.reset();
         self.dest_guid_prefix = self.own_guid_prefix;
@@ -369,7 +380,12 @@ impl MessageReceiver {
         for submsg in rtps_msg.submessages {
             match submsg.body {
                 SubMessageBody::Entity(e) => {
-                    match self.handle_entity_submessage(e, writers, readers) {
+                    match self.handle_entity_submessage(
+                        e,
+                        writers,
+                        readers,
+                        notify_entity_update_sender,
+                    ) {
                         Ok(rt) => {
                             if let Some(mut rt) = rt {
                                 rtv.append(&mut rt)
@@ -410,16 +426,23 @@ impl MessageReceiver {
         entity_subm: EntitySubmessage,
         writers: &mut BTreeMap<EntityId, Writer>,
         readers: &mut BTreeMap<EntityId, Box<dyn RtpsReader>>,
+        notify_entity_update_sender: &mio_channel::Sender<EntityUpdate>,
     ) -> Result<Option<Vec<ReaderTimer>>, MessageError> {
         match entity_subm {
             EntitySubmessage::AckNack(acknack, flags) => self
                 .handle_acknack_submsg(acknack, flags, writers)
                 .map(|_| None),
             EntitySubmessage::Data(data, flags) => {
-                self.handle_data_submsg(data, flags, readers, writers)
+                self.handle_data_submsg(data, flags, readers, writers, notify_entity_update_sender)
             }
             EntitySubmessage::DataFrag(data_frag, flags) => self
-                .handle_datafrag_submsg(data_frag, flags, readers, writers)
+                .handle_datafrag_submsg(
+                    data_frag,
+                    flags,
+                    readers,
+                    writers,
+                    notify_entity_update_sender,
+                )
                 .map(|_| None),
             EntitySubmessage::Gap(gap, flags) => {
                 self.handle_gap_submsg(gap, flags, readers).map(|_| None)
@@ -545,6 +568,7 @@ impl MessageReceiver {
         flag: BitFlags<DataFlag>,
         readers: &mut BTreeMap<EntityId, Box<dyn RtpsReader>>,
         writers: &mut BTreeMap<EntityId, Writer>,
+        notify_entity_update_sender: &mio_channel::Sender<EntityUpdate>,
     ) -> Result<Option<Vec<ReaderTimer>>, MessageError> {
         // rtps 2.3 spec 8.3.7.2 Data
 
@@ -748,6 +772,7 @@ impl MessageReceiver {
                 data_key,
                 writers,
                 readers,
+                notify_entity_update_sender,
             )?;
         } else if data.writer_id == EntityId::SEDP_BUILTIN_PUBLICATIONS_ANNOUNCER
             || data.reader_id == EntityId::SEDP_BUILTIN_PUBLICATIONS_DETECTOR
@@ -1035,6 +1060,7 @@ impl MessageReceiver {
         data_key: DataKey,
         writers: &mut BTreeMap<EntityId, Writer>,
         readers: &mut BTreeMap<EntityId, Box<dyn RtpsReader>>,
+        notify_entity_update_sender: &mio_channel::Sender<EntityUpdate>,
     ) -> Result<(), MessageError> {
         if let Some(status_info) = inline_qos.status_info {
             if status_info.contains(StatusInfoFlag::Disposed)
@@ -1124,12 +1150,16 @@ impl MessageReceiver {
             )));
         }
         let guid_prefix = new_data.guid.guid_prefix;
+        let lease_duration = CoreDuration::from(new_data.lease_duration);
         trace!("handle SPDP message from: {}", guid_prefix);
         let known = self.disc_db.write_participant(
             guid_prefix,
             Timestamp::now().unwrap_or(Timestamp::TIME_INVALID),
             new_data.clone(),
         );
+        notify_entity_update_sender
+            .send(EntityUpdate::ParticipantUpdate(guid_prefix, lease_duration))
+            .expect("failed to send data via channel 'notify_entity_update_sender'");
         // TODO: if the participant is known, but parameters updated what to do?
         if !known {
             let locators = if !new_data.metarraffic_unicast_locator_list.is_empty() {
@@ -1581,6 +1611,7 @@ impl MessageReceiver {
         flag: BitFlags<DataFragFlag>,
         readers: &mut BTreeMap<EntityId, Box<dyn RtpsReader>>,
         writers: &mut BTreeMap<EntityId, Writer>,
+        notify_entity_update_sender: &mio_channel::Sender<EntityUpdate>,
     ) -> Result<Option<Vec<ReaderTimer>>, MessageError> {
         let writer_guid = GUID::new(self.source_guid_prefix, data_frag.writer_id);
         if let std::collections::btree_map::Entry::Occupied(mut entry) = self
@@ -1591,7 +1622,13 @@ impl MessageReceiver {
             let e = entry.get_mut();
             if e.add_data_frag(flag, data_frag)? {
                 let (data_flag, data) = entry.remove().into_data()?;
-                self.handle_data_submsg(data, data_flag, readers, writers)
+                self.handle_data_submsg(
+                    data,
+                    data_flag,
+                    readers,
+                    writers,
+                    notify_entity_update_sender,
+                )
             } else {
                 Ok(None)
             }
@@ -1600,7 +1637,13 @@ impl MessageReceiver {
             let entry = DataFragBufferEntry::new_from_data_frag(flag, data_frag);
             if entry.is_complete() {
                 let (data_flag, data) = entry.into_data()?;
-                self.handle_data_submsg(data, data_flag, readers, writers)
+                self.handle_data_submsg(
+                    data,
+                    data_flag,
+                    readers,
+                    writers,
+                    notify_entity_update_sender,
+                )
             } else {
                 self.data_frag_buffer
                     .buf

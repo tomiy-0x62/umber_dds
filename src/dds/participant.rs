@@ -1,11 +1,8 @@
 use crate::discovery::{
     create_builtin_endpoints,
     discovery_db::DiscoveryDB,
-    structure::{
-        builtin_endpoint::BuiltinEndpoint,
-        data::{DiscoveredReaderData, DiscoveredWriterData, SPDPdiscoveredParticipantData},
-    },
-    Discovery, DiscoveryDBUpdateNotifier, ParticipantMessageCmd,
+    structure::{builtin_endpoint::BuiltinEndpoint, data::SPDPdiscoveredParticipantData},
+    Discovery, DiscoveryDBUpdateNotifier, EntityUpdate, ParticipantMessageCmd,
 };
 use crate::message::{
     message_header::ProtocolVersion,
@@ -108,10 +105,8 @@ impl DomainParticipant {
         let (discdb_update_sender, discdb_update_receiver) =
             mio_channel::channel::<DiscoveryDBUpdateNotifier>();
         let discovery_db = DiscoveryDB::new();
-        let (notify_new_writer_sender, notify_new_writer_receiver) =
-            mio_channel::channel::<(EntityId, DiscoveredWriterData)>();
-        let (notify_new_reader_sender, notify_new_reader_receiver) =
-            mio_channel::channel::<(EntityId, DiscoveredReaderData)>();
+        let (notify_entity_update_sender, notify_entity_update_receiver) =
+            mio_channel::channel::<EntityUpdate>();
         let (participant_msg_cmd_sender, participant_msg_cmd_receiver) =
             mio_channel::sync_channel::<ParticipantMessageCmd>(32);
 
@@ -171,8 +166,7 @@ impl DomainParticipant {
                     guid_prefix,
                     ev_loop_ing.create_writer_receiver,
                     ev_loop_ing.create_reader_receiver,
-                    notify_new_writer_sender,
-                    notify_new_reader_sender,
+                    notify_entity_update_sender,
                     discovery_db_clone,
                     discdb_update_receiver,
                     serialized_spdp_data_clone,
@@ -199,8 +193,7 @@ impl DomainParticipant {
                     spdp_data_kh,
                     drop_entity_receiver,
                     discdb_update_sender,
-                    notify_new_writer_receiver,
-                    notify_new_reader_receiver,
+                    notify_entity_update_receiver,
                     participant_msg_cmd_receiver,
                     event_loop_stop_sender,
                 );

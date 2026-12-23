@@ -6,8 +6,7 @@ use crate::dds::qos::{
 use crate::dds::tokens::*;
 use crate::discovery::{
     discovery_db::{DiscoveryDB, EndpointState},
-    structure::data::{DiscoveredReaderData, DiscoveredWriterData},
-    BuiltinEndpointsIngredients, DiscoveryDBUpdateNotifier,
+    BuiltinEndpointsIngredients, DiscoveryDBUpdateNotifier, EntityUpdate,
 };
 use crate::rtps::cache::{HCKey, InstanceHandle};
 use crate::rtps::reader::{ReaderIngredientsType, ReaderTimer, RtpsReader};
@@ -43,10 +42,8 @@ pub struct EventLoop {
     create_writer_receiver: mio_channel::Receiver<WriterIngredients>,
     // receive writer ingredients from subscriber
     create_reader_receiver: mio_channel::Receiver<Box<dyn ReaderIngredientsType>>,
-    // notify new writer to discovery module
-    notify_new_writer_sender: mio_channel::Sender<(EntityId, DiscoveredWriterData)>,
-    // notify new reader to discovery module
-    notify_new_reader_sender: mio_channel::Sender<(EntityId, DiscoveredReaderData)>,
+    // notify entity_update to discovery module
+    notify_entity_update_sender: mio_channel::Sender<EntityUpdate>,
     writers: BTreeMap<EntityId, Writer>,
     readers: BTreeMap<EntityId, Box<dyn RtpsReader>>,
     udp_sender: Arc<UdpSender>,
@@ -81,8 +78,7 @@ impl EventLoop {
         participant_guidprefix: GuidPrefix,
         create_writer_receiver: mio_channel::Receiver<WriterIngredients>,
         create_reader_receiver: mio_channel::Receiver<Box<dyn ReaderIngredientsType>>,
-        notify_new_writer_sender: mio_channel::Sender<(EntityId, DiscoveredWriterData)>,
-        notify_new_reader_sender: mio_channel::Sender<(EntityId, DiscoveredReaderData)>,
+        notify_entity_update_sender: mio_channel::Sender<EntityUpdate>,
         discovery_db: DiscoveryDB,
         discdb_update_receiver: mio_channel::Receiver<DiscoveryDBUpdateNotifier>,
         spdp_data: SerializedPayload,
@@ -224,8 +220,7 @@ impl EventLoop {
             message_receiver,
             create_writer_receiver,
             create_reader_receiver,
-            notify_new_writer_sender,
-            notify_new_reader_sender,
+            notify_entity_update_sender,
             writers: BTreeMap::new(),
             readers: BTreeMap::new(),
             udp_sender: Arc::new(udp_sender),
@@ -391,6 +386,7 @@ impl EventLoop {
                                     packets,
                                     &mut self.writers,
                                     &mut self.readers,
+                                    &self.notify_entity_update_sender,
                                 ) {
                                     self.handle_set_reader_timer(&reader_timers);
                                 };
@@ -403,6 +399,7 @@ impl EventLoop {
                                     packets,
                                     &mut self.writers,
                                     &mut self.readers,
+                                    &self.notify_entity_update_sender,
                                 ) {
                                     self.handle_set_reader_timer(&reader_timers);
                                 };
@@ -771,8 +768,11 @@ impl EventLoop {
             && writer.entity_id() != EntityId::SEDP_BUILTIN_SUBSCRIPTIONS_ANNOUNCER
             && writer.entity_id() != EntityId::P2P_BUILTIN_PARTICIPANT_MESSAGE_WRITER
         {
-            self.notify_new_writer_sender
-                .send((writer.entity_id(), writer.sedp_data()))
+            self.notify_entity_update_sender
+                .send(EntityUpdate::NewWriter(
+                    writer.entity_id(),
+                    writer.sedp_data(),
+                ))
                 .expect("failed to send data via channel 'notify_new_writer_sender'");
         }
         self.discovery_db.write_local_writer(
@@ -794,8 +794,11 @@ impl EventLoop {
             && reader_entity_id != EntityId::SEDP_BUILTIN_SUBSCRIPTIONS_DETECTOR
             && reader_entity_id != EntityId::P2P_BUILTIN_PARTICIPANT_MESSAGE_READER
         {
-            self.notify_new_reader_sender
-                .send((reader_entity_id, reader.sedp_data()))
+            self.notify_entity_update_sender
+                .send(EntityUpdate::NewReader(
+                    reader_entity_id,
+                    reader.sedp_data(),
+                ))
                 .expect("failed to send data via channle 'notify_new_reader_sender'");
         }
         trace!(

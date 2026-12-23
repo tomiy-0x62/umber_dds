@@ -240,6 +240,12 @@ pub enum ParticipantMessageCmd {
     SendData(ParticipantMessageData),
 }
 
+pub enum EntityUpdate {
+    NewWriter(EntityId, DiscoveredWriterData),
+    NewReader(EntityId, DiscoveredReaderData),
+    ParticipantUpdate(GuidPrefix, CoreDuration),
+}
+
 #[allow(dead_code)]
 pub struct Discovery {
     dp: DomainParticipant,
@@ -263,12 +269,11 @@ pub struct Discovery {
     p2p_builtin_participant_msg_reader: DataReader<ParticipantMessageData>,
     spdp_send_timer: Timer<()>,
     spdp_send_timer_timeout: Timeout,
-    participant_liveliness_timer: Timer<()>,
-    participant_liveliness_timer_timeout: Timeout,
+    participant_liveliness_timer: Timer<GuidPrefix>,
+    participant_liveliness_timer_timeout: BTreeMap<GuidPrefix, Timeout>,
     local_writers_data: BTreeMap<EntityId, DiscoveredWriterData>,
-    notify_new_writer_receiver: mio_channel::Receiver<(EntityId, DiscoveredWriterData)>,
+    notify_entity_update_receiver: mio_channel::Receiver<EntityUpdate>,
     local_readers_data: BTreeMap<EntityId, DiscoveredReaderData>,
-    notify_new_reader_receiver: mio_channel::Receiver<(EntityId, DiscoveredReaderData)>,
     participant_msg_cmd_reveiver: mio_channel::Receiver<ParticipantMessageCmd>,
     event_loop_stop_sender: mio_channel::SyncSender<()>,
 }
@@ -283,8 +288,7 @@ impl Discovery {
         self_spdp_data_kh: Option<KeyHash>,
         drop_entity_receiver: mio_channel::Receiver<GUID>,
         discdb_update_sender: mio_channel::Sender<DiscoveryDBUpdateNotifier>,
-        notify_new_writer_receiver: mio_channel::Receiver<(EntityId, DiscoveredWriterData)>,
-        notify_new_reader_receiver: mio_channel::Receiver<(EntityId, DiscoveredReaderData)>,
+        notify_entity_update_receiver: mio_channel::Receiver<EntityUpdate>,
         participant_msg_cmd_reveiver: mio_channel::Receiver<ParticipantMessageCmd>,
         event_loop_stop_sender: mio_channel::SyncSender<()>,
     ) -> Self {
@@ -315,8 +319,7 @@ impl Discovery {
             PollOpt::edge(),
         )
         .expect("failed to register timer 'spdp_send_timer' with poll");
-        let mut participant_liveliness_timer: Timer<()> = Timer::default();
-        let pl_to = participant_liveliness_timer.set_timeout(CoreDuration::new(5, 0), ());
+        let participant_liveliness_timer: Timer<GuidPrefix> = Timer::default();
         poll.register(
             &participant_liveliness_timer,
             PARTICIPANT_LIVELINESS_TIMER,
@@ -325,26 +328,19 @@ impl Discovery {
         )
         .expect("failed to register timer 'participant_liveliness_timer' with poll");
         poll.register(
-            &notify_new_writer_receiver,
-            DISC_WRITER_ADD,
+            &notify_entity_update_receiver,
+            DISC_ENTITY_UPDATE,
             Ready::readable(),
             PollOpt::edge(),
         )
-        .expect("failed to register receiver 'notify_new_writer_receiver' with poll");
-        poll.register(
-            &notify_new_reader_receiver,
-            DISC_READER_ADD,
-            Ready::readable(),
-            PollOpt::edge(),
-        )
-        .expect("failed to register receiver 'notify_new_reader_receiver' with poll");
+        .expect("failed to register receiver 'notify_entity_update_receiver' with poll");
         poll.register(
             &participant_msg_cmd_reveiver,
             PARTICIPANT_MESSAGE_CMD_RECEIVER,
             Ready::readable(),
             PollOpt::edge(),
         )
-        .expect("failed to register receiver 'notify_new_reader_receiver' with poll");
+        .expect("failed to register receiver 'participant_msg_cmd_reveiver' with poll");
         Self {
             dp,
             discovery_db,
@@ -368,11 +364,10 @@ impl Discovery {
             spdp_send_timer,
             spdp_send_timer_timeout: spdp_to,
             participant_liveliness_timer,
-            participant_liveliness_timer_timeout: pl_to,
+            participant_liveliness_timer_timeout: BTreeMap::new(),
             local_writers_data: BTreeMap::new(),
-            notify_new_writer_receiver,
+            notify_entity_update_receiver,
             local_readers_data: BTreeMap::new(),
-            notify_new_reader_receiver,
             participant_msg_cmd_reveiver,
             event_loop_stop_sender,
         }
@@ -409,38 +404,50 @@ impl Discovery {
                         PARTICIPANT_MESSAGE_READER => { /*self.handle_participant_message()*/ }
                         PARTICIPANT_LIVELINESS_TIMER => {
                             trace!("fired PARTICIPANT_LIVELINESS_TIMER");
-                            let (next_duration, lost_participants) =
-                                self.discovery_db.check_participant_liveliness();
-                            for l in lost_participants {
+                            while let Some(guid_p) = self.participant_liveliness_timer.poll() {
+                                self.discovery_db.remove_participant(guid_p);
                                 self.discdb_update_sender
-                                    .send(DiscoveryDBUpdateNotifier::DeleteParticipant(l))
+                                    .send(DiscoveryDBUpdateNotifier::DeleteParticipant(guid_p))
                                     .expect(
                                         "failed to send update notification to discdb_update_sender",
                                     );
-                                info!("Liveliness of Participant Lost\n\tParticipant: {}", l);
+                                info!("Liveliness of Participant Lost\n\tParticipant: {}", guid_p);
                             }
-                            self.participant_liveliness_timer_timeout = self
-                                .participant_liveliness_timer
-                                .set_timeout(next_duration, ());
                         }
-                        DISC_WRITER_ADD => {
-                            while let Ok((eid, data)) = self.notify_new_writer_receiver.try_recv() {
-                                self.sedp_builtin_pub_writer.write_builtin_data(&data, true);
-                                self.local_writers_data.insert(eid, data);
-                                debug!(
+                        DISC_ENTITY_UPDATE => {
+                            while let Ok(eu) = self.notify_entity_update_receiver.try_recv() {
+                                match eu {
+                                    EntityUpdate::NewWriter(eid, data) => {
+                                        self.sedp_builtin_pub_writer
+                                            .write_builtin_data(&data, true);
+                                        self.local_writers_data.insert(eid, data);
+                                        debug!(
                                     "add Writer to Discovery's local_writers\n\tWriter: {} ",
                                     eid
                                 );
-                            }
-                        }
-                        DISC_READER_ADD => {
-                            while let Ok((eid, data)) = self.notify_new_reader_receiver.try_recv() {
-                                self.sedp_builtin_sub_writer.write_builtin_data(&data, true);
-                                self.local_readers_data.insert(eid, data);
-                                debug!(
+                                    }
+                                    EntityUpdate::NewReader(eid, data) => {
+                                        self.sedp_builtin_sub_writer
+                                            .write_builtin_data(&data, true);
+                                        self.local_readers_data.insert(eid, data);
+                                        debug!(
                                     "add Reader to Discovery's local_readers\n\tReader: {} ",
                                     eid
                                 );
+                                    }
+                                    EntityUpdate::ParticipantUpdate(guid_p, ld) => {
+                                        if let Some(to) =
+                                            self.participant_liveliness_timer_timeout.get(&guid_p)
+                                        {
+                                            self.participant_liveliness_timer.cancel_timeout(to);
+                                        }
+                                        let to = self
+                                            .participant_liveliness_timer
+                                            .set_timeout(ld, guid_p);
+                                        self.participant_liveliness_timer_timeout
+                                            .insert(guid_p, to);
+                                    }
+                                }
                             }
                         }
                         DROP_ENTITY => {
@@ -465,8 +472,9 @@ impl Discovery {
                                     self.spdp_send_timer
                                         .cancel_timeout(&self.spdp_send_timer_timeout);
                                     // stop PARTICIPANT_LIVELINESS_TIMER
-                                    self.participant_liveliness_timer
-                                        .cancel_timeout(&self.participant_liveliness_timer_timeout);
+                                    for to in self.participant_liveliness_timer_timeout.values() {
+                                        self.participant_liveliness_timer.cancel_timeout(to);
+                                    }
                                     self.spdp_builtin_participant_writer.write_data_ud(guid);
                                     self.event_loop_stop_sender
                                         .send(())
