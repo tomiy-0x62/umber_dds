@@ -930,7 +930,7 @@ impl HistoryCache {
                 // select the owner is such that all DataReader objects will make the same choice of the particular DataWriter that is the owner.
                 //
                 // In this implementation, if multiple Writers have the same `OwnershipStrength`,
-                // the Writer with the greatest `GUID` is selected as the owner.
+                // the Writer with the smallest `GUID` is selected as the owner.
                 for (&wguid, wi) in v {
                     if wi.owner_ship_strength > most_strong {
                         most_strong = wi.owner_ship_strength;
