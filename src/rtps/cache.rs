@@ -520,28 +520,6 @@ impl HistoryCache {
             false
         }
     }
-    fn most_strong(&self, instance_handle: InstanceHandle) -> Option<GUID> {
-        assert_eq!(self.hc_type, HistoryCacheType::Reader);
-        let mut res = None;
-        if let Some(v) = self.remote_writer_instance_state.get(&instance_handle) {
-            let mut most_strong = OwnershipStrength(i32::MIN);
-            // DDS v1.4 spec, 2.2.3.9.2 EXCLUSIVE kind
-            // It is possible that multiple DataWriter objects with the same strength modify the same instance.
-            // If this occurs the Service will pick one of the DataWriter objects as the “owner.”
-            // It is not specified how the owner is selected. However, it is required that the policy used to
-            // select the owner is such that all DataReader objects will make the same choice of the particular DataWriter that is the owner.
-            //
-            // In this implementation, if multiple Writers have the same `OwnershipStrength`,
-            // the Writer with the greatest `GUID` is selected as the owner.
-            for (&wguid, wi) in v {
-                if wi.owner_ship_strength > most_strong {
-                    most_strong = wi.owner_ship_strength;
-                    res = Some(wguid);
-                }
-            }
-        }
-        res
-    }
     pub fn remove_writer(&mut self, writer_guid: GUID) {
         assert_eq!(self.hc_type, HistoryCacheType::Reader);
         for (&ih, v) in self.remote_writer_instance_state.iter_mut() {
@@ -918,14 +896,12 @@ impl HistoryCache {
             unreachable!("attempt to udpate state of unkown instance");
         }
 
-        let most_strong = self.most_strong(instance_handle);
         self.apply_remote_instance_state_transition(
             instance_handle,
             w_instance_state,
             writer_guid,
             owner_ship,
             owner,
-            most_strong,
         );
     }
 
@@ -936,9 +912,37 @@ impl HistoryCache {
         writer_guid: GUID,
         owner_ship: Ownership,
         owner: Option<GUID>,
-        most_strong: Option<GUID>,
     ) {
-        if let Some(is) = self.instance_state.get_mut(&instance_handle) {
+        fn most_strong(
+            remote_writer_instance_state: &BTreeMap<
+                InstanceHandle,
+                BTreeMap<GUID, WtierInstanceInfo>,
+            >,
+            instance_handle: InstanceHandle,
+        ) -> Option<GUID> {
+            let mut res = None;
+            if let Some(v) = remote_writer_instance_state.get(&instance_handle) {
+                let mut most_strong = OwnershipStrength(i32::MIN);
+                // DDS v1.4 spec, 2.2.3.9.2 EXCLUSIVE kind
+                // It is possible that multiple DataWriter objects with the same strength modify the same instance.
+                // If this occurs the Service will pick one of the DataWriter objects as the “owner.”
+                // It is not specified how the owner is selected. However, it is required that the policy used to
+                // select the owner is such that all DataReader objects will make the same choice of the particular DataWriter that is the owner.
+                //
+                // In this implementation, if multiple Writers have the same `OwnershipStrength`,
+                // the Writer with the greatest `GUID` is selected as the owner.
+                for (&wguid, wi) in v {
+                    if wi.owner_ship_strength > most_strong {
+                        most_strong = wi.owner_ship_strength;
+                        res = Some(wguid);
+                    }
+                }
+            }
+            res
+        }
+        let is = &mut self.instance_state;
+        let rwis = &self.remote_writer_instance_state;
+        if let Some(is) = is.get_mut(&instance_handle) {
             match is.state {
                 InstanceStateKind::Alive => match w_instance_state {
                     WriterInstanceStateKind::Alive => match owner_ship {
@@ -948,6 +952,7 @@ impl HistoryCache {
                         Ownership::Exclusive => {
                             if let Some(owner) = owner {
                                 if owner != writer_guid {
+                                    let most_strong = most_strong(rwis, instance_handle);
                                     self.instance_owner
                                         .insert(instance_handle, most_strong.unwrap());
                                 }
@@ -1006,6 +1011,7 @@ impl HistoryCache {
                             is.viewed = false;
                         }
                         Ownership::Exclusive => {
+                            let most_strong = most_strong(rwis, instance_handle);
                             if owner == Some(writer_guid)
                                 || owner.is_none()
                                 || most_strong == Some(writer_guid)
